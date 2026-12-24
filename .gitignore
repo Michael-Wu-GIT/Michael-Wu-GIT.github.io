@@ -3,3 +3,6 @@ data/messages.db-shm
 data/messages.db-wal
 node_modules/
 .DS_Store
+.env
+.env.*
+!.env.example
