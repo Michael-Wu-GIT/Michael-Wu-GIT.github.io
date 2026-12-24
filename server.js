@@ -54,6 +54,7 @@ async function initializeDatabase() {
         }
         await pool.query("UPDATE messages SET company_name = '未知' WHERE company_name IS NULL");
         await pool.query('ALTER TABLE messages ALTER COLUMN company_name SET NOT NULL');
+        await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS phone TEXT');
         const currentColumns = await pool.query(`
             SELECT column_name
             FROM information_schema.columns
@@ -78,17 +79,21 @@ async function initializeDatabase() {
     const columns = database.prepare('PRAGMA table_info(messages)').all();
     const hasCompanyName = columns.some(column => column.name === 'company_name');
     const hasLegacyName = columns.some(column => column.name === 'name');
+    const hasPhone = columns.some(column => column.name === 'phone');
     legacyNameColumn = hasLegacyName;
     if (hasLegacyName && !hasCompanyName) {
         database.exec('ALTER TABLE messages ADD COLUMN company_name TEXT');
         database.exec('UPDATE messages SET company_name = name WHERE company_name IS NULL');
+    }
+    if (!hasPhone) {
+        database.exec('ALTER TABLE messages ADD COLUMN phone TEXT');
     }
 }
 
 async function getMessages() {
     if (usePostgres) {
         const result = await pool.query(`
-            SELECT id, company_name, content, created_at
+            SELECT id, company_name, phone, content, created_at
             FROM messages
             ORDER BY id DESC
         `);
@@ -96,13 +101,13 @@ async function getMessages() {
     }
 
     return database.prepare(`
-        SELECT id, company_name, content, created_at
+        SELECT id, company_name, phone, content, created_at
         FROM messages
         ORDER BY id DESC
     `).all();
 }
 
-async function saveMessage(companyName, content) {
+async function saveMessage(companyName, content, phone) {
     if (usePostgres) {
         // 动态 INSERT：根据当前实际表结构构建，兼容任意历史改造过的表。
         // 有 name 列时同步写入，保证历史兼容查询仍可用。
@@ -128,6 +133,11 @@ async function saveMessage(companyName, content) {
                 insertValues.push(content);
                 continue;
             }
+            if (column.column_name === 'phone') {
+                insertColumns.push(column.column_name);
+                insertValues.push(phone || null);
+                continue;
+            }
             // 未识别的列：仅当必填且无默认值时干预，否则交给数据库默认值填
             if (column.is_nullable === 'NO' && !column.column_default) {
                 throw new Error(`messages 表存在未知必填字段：${column.column_name}，请人工处理`);
@@ -143,15 +153,16 @@ async function saveMessage(companyName, content) {
         return result.rows[0].id;
     }
 
+    const insertCols = ['company_name', 'content', 'phone'];
+    const insertVals = [companyName, content, phone || null];
     if (legacyNameColumn) {
-        const result = database.prepare(
-            'INSERT INTO messages (name, company_name, content) VALUES (?, ?, ?)'
-        ).run(companyName, companyName, content);
-        return Number(result.lastInsertRowid);
+        insertCols.unshift('name');
+        insertVals.unshift(companyName);
     }
+    const placeholders = insertCols.map(() => '?').join(', ');
     const result = database.prepare(
-        'INSERT INTO messages (company_name, content) VALUES (?, ?)'
-    ).run(companyName, content);
+        `INSERT INTO messages (${insertCols.join(', ')}) VALUES (${placeholders})`
+    ).run(...insertVals);
     return Number(result.lastInsertRowid);
 }
 
@@ -224,7 +235,8 @@ const ADMIN_PAGE_STYLE = `
         th, td { padding: 14px 16px; text-align: left; vertical-align: top; border-bottom: 1px solid #eaecf0; }
         th { color: #344054; background: #f9fafb; font-weight: 600; white-space: nowrap; }
         td:nth-child(1) { color: #98a2b3; }
-        td:nth-child(4) { color: #667085; white-space: nowrap; }
+        td:nth-child(3) { white-space: nowrap; color: #475467; }
+        td:nth-child(5) { color: #667085; white-space: nowrap; }
         tbody tr:hover { background: #fcfcfd; }
         tbody tr:last-child td { border-bottom: 0; }
         pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: inherit; color: #344054; }
@@ -263,6 +275,7 @@ function sendMessagesTable(response, messages) {
     const rows = messages.map(message => `        <tr>
             <td>${escapeHtml(message.id)}</td>
             <td>${escapeHtml(message.company_name)}</td>
+            <td>${escapeHtml(message.phone)}</td>
             <td><pre>${escapeHtml(message.content)}</pre></td>
             <td>${escapeHtml(formatTimestamp(message.created_at))}</td>
         </tr>`).join('\n');
@@ -275,9 +288,9 @@ function sendMessagesTable(response, messages) {
         </div>
         <div class="table-wrap">
             <table>
-                <thead><tr><th>ID</th><th>公司名</th><th>留言内容</th><th>提交时间</th></tr></thead>
+                <thead><tr><th>ID</th><th>公司名</th><th>电话</th><th>留言内容</th><th>提交时间</th></tr></thead>
                 <tbody>
-${rows || '            <tr><td class="empty" colspan="4">暂无留言</td></tr>'}
+${rows || '            <tr><td class="empty" colspan="5">暂无留言</td></tr>'}
                 </tbody>
             </table>
         </div>`;
@@ -378,8 +391,8 @@ async function handleRequest(request, response) {
         return;
     }
 
-    // 留言数据入口：带认证或浏览器地址栏访问 → 渲染 HTML 表格页；前端 fetch → JSON
-    if (request.method === 'GET' && ['/admin', '/api/messages', '/api/mess'].includes(pathname)) {
+    // 后台入口：仅 /admin，需 Basic 认证 → 渲染 HTML 留言表格页（不再对外提供公开 JSON）
+    if (request.method === 'GET' && pathname === '/admin') {
         const sentCredentials = (request.headers.authorization || '').startsWith('Basic ');
 
         if (sentCredentials) {
@@ -401,31 +414,31 @@ async function handleRequest(request, response) {
             return;
         }
 
-        if (pathname === '/admin' || wantsHtml(request)) {
-            sendAdminLoginChallenge(response, false);
-            return;
-        }
-
-        sendJson(response, 200, await getMessages());
+        sendAdminLoginChallenge(response, false);
         return;
     }
 
     if (request.method === 'POST' && pathname === '/api/messages') {
         try {
             const body = JSON.parse(await readRequestBody(request));
-            const companyName = String(body.companyName || body.company || body.name || '').trim();
+            const companyName = String(body.companyName || body.company || '').trim();
+            const phone = String(body.phone || '').trim();
             const content = String(body.content || '').trim();
 
-            if (!companyName || !content) {
-                sendJson(response, 400, { error: '公司名和留言内容不能为空' });
+            if (!companyName || !phone || !content) {
+                sendJson(response, 400, { error: '公司名称、联系电话和咨询需求不能为空' });
                 return;
             }
-            if (companyName.length > 100 || content.length > 5000) {
-                sendJson(response, 400, { error: '公司名或留言内容超过长度限制' });
+            if (companyName.length > 100 || phone.length > 30 || content.length > 5000) {
+                sendJson(response, 400, { error: '字段长度超出限制' });
+                return;
+            }
+            if (!/^[\d+\-\s()]{5,30}$/.test(phone)) {
+                sendJson(response, 400, { error: '联系电话格式不正确' });
                 return;
             }
 
-            const id = await saveMessage(companyName, content);
+            const id = await saveMessage(companyName, content, phone);
             sendJson(response, 201, {
                 id,
                 message: '留言提交成功'
