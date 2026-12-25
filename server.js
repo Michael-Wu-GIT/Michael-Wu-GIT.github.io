@@ -64,6 +64,7 @@ async function initializeDatabase() {
         `);
         postgresMessageColumns = new Set(currentColumns.rows.map(row => row.column_name));
         legacyNameColumn = postgresMessageColumns.has('name');
+        await backfillPhoneFromContent();
         return;
     }
 
@@ -95,6 +96,30 @@ async function initializeDatabase() {
         database.exec('ALTER TABLE messages ADD COLUMN source TEXT');
     }
     database.exec("UPDATE messages SET source = 'main' WHERE source IS NULL");
+    await backfillPhoneFromContent();
+}
+
+// 一次性历史数据修复：旧版前端把电话拼进了 content（"电话：xxx\n正文"）而 phone 列为空。
+// 把电话拆回 phone 列、content 仅保留正文。幂等：只处理 phone 为空且 content 以"电话："开头的行。
+async function backfillPhoneFromContent() {
+    const rows = usePostgres
+        ? (await pool.query("SELECT id, content FROM messages WHERE (phone IS NULL OR phone = '') AND content LIKE '电话：%'")).rows
+        : database.prepare("SELECT id, content FROM messages WHERE (phone IS NULL OR phone = '') AND content LIKE '电话：%'").all();
+    let fixed = 0;
+    for (const row of rows) {
+        const m = /^电话：\s*([^\n]+)\n?([\s\S]*)$/.exec(row.content);
+        if (!m) continue;
+        const phone = m[1].trim();
+        const rest = m[2].trim();
+        if (!phone) continue;
+        if (usePostgres) {
+            await pool.query('UPDATE messages SET phone = $1, content = $2 WHERE id = $3', [phone, rest, row.id]);
+        } else {
+            database.prepare('UPDATE messages SET phone = ?, content = ? WHERE id = ?').run(phone, rest, row.id);
+        }
+        fixed++;
+    }
+    if (fixed) console.log(`历史留言电话字段修复：${fixed} 条`);
 }
 
 async function getMessages() {
