@@ -81,20 +81,25 @@
   // 4) 表单提交：Formspree 真实后端 + loading 态 + Toast
   const form = document.getElementById('consultForm');
   const submitBtn = document.getElementById('submitBtn');
+
+  const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const API_BASE_URL = window.MESSAGE_API_BASE || (window.location.protocol === 'file:' ? 'http://localhost:3000' : isLocalHost ? window.location.origin : 'https://message-api-o8nd.onrender.com');
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const name = document.getElementById('fName').value.trim();
+    const contact = document.getElementById('fWay').value.trim();
     const need = document.getElementById('fNeed').value.trim();
     if (!need) { document.getElementById('fNeed').focus(); return; }
+    if (!contact) { showToast('请填写联系方式，方便回复您', true); document.getElementById('fWay').focus(); return; }
 
     submitBtn.classList.add('loading');
     submitBtn.textContent = '提交中…';
 
     try {
-      const formData = new FormData(form);
-      const resp = await fetch(form.action, {
+      const resp = await fetch(`${API_BASE_URL}/api/messages`, {
         method: 'POST',
-        body: formData,
-        headers: { 'Accept': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'ai', companyName: name, phone: contact, content: need })
       });
       if (resp.ok) {
         showToast('✅ 咨询已发送，我会尽快回复您');

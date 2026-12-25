@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https://formspree.io; form-action 'self' https://formspree.io; frame-ancestors 'none';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https://message-api-o8nd.onrender.com; form-action 'self' https://message-api-o8nd.onrender.com; frame-ancestors 'none';">
   <meta name="build-time" content="2026-09-22T05:00:00Z">
   <title>咨询提示词模板库 + 交付物自动化 | 老吴 · AI 智能体定制</title>
   <meta name="description" content="按'版本化四条铁律'管理的 11 场景 Prompt 库（报告写作 / 深度分析 / 需求分析等），配套 Word / PPT 自动生成脚本，每场景留档失败案例持续迭代。">
@@ -206,7 +206,8 @@
       <button id="modalClose" class="text-slate-500 hover:text-white text-xl leading-none px-1" aria-label="关闭">✕</button>
     </div>
     <p class="mt-1 text-xs text-slate-500">填写后选择发送方式，无需注册登录</p>
-    <form id="consultForm" class="mt-6 space-y-4" action="https://formspree.io/f/your-form-id" method="POST">
+    <form id="consultForm" class="mt-6 space-y-4" action="https://message-api-o8nd.onrender.com/api/messages" method="POST">
+      <input type="hidden" name="source" value="ai">
       <div>
         <label for="fName" class="block text-xs text-slate-400 mb-1.5">怎么称呼你</label>
         <input id="fName" name="name" type="text" maxlength="30" placeholder="例如：王总 / 小李"
@@ -229,7 +230,7 @@
       </div>
       <p id="wxDone" class="hidden text-xs text-accent text-center pt-1">已复制 ✓ 微信 13632525397，粘贴发送即可</p>
       <p class="text-[11px] text-slate-600 text-center leading-relaxed">
-        提交后将发送邮件通知我；「微信粘贴」仅复制到你的剪贴板。
+        提交后我会收到留言并尽快回复；「微信粘贴」仅复制到你的剪贴板。
       </p>
     </form>
   </div>

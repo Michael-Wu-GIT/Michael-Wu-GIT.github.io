@@ -55,6 +55,8 @@ async function initializeDatabase() {
         await pool.query("UPDATE messages SET company_name = '未知' WHERE company_name IS NULL");
         await pool.query('ALTER TABLE messages ALTER COLUMN company_name SET NOT NULL');
         await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS phone TEXT');
+        await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS source TEXT');
+        await pool.query("UPDATE messages SET source = 'main' WHERE source IS NULL");
         const currentColumns = await pool.query(`
             SELECT column_name
             FROM information_schema.columns
@@ -88,12 +90,17 @@ async function initializeDatabase() {
     if (!hasPhone) {
         database.exec('ALTER TABLE messages ADD COLUMN phone TEXT');
     }
+    const hasSource = columns.some(column => column.name === 'source');
+    if (!hasSource) {
+        database.exec('ALTER TABLE messages ADD COLUMN source TEXT');
+    }
+    database.exec("UPDATE messages SET source = 'main' WHERE source IS NULL");
 }
 
 async function getMessages() {
     if (usePostgres) {
         const result = await pool.query(`
-            SELECT id, company_name, phone, content, created_at
+            SELECT id, company_name, phone, content, created_at, source
             FROM messages
             ORDER BY id DESC
         `);
@@ -101,13 +108,13 @@ async function getMessages() {
     }
 
     return database.prepare(`
-        SELECT id, company_name, phone, content, created_at
+        SELECT id, company_name, phone, content, created_at, source
         FROM messages
         ORDER BY id DESC
     `).all();
 }
 
-async function saveMessage(companyName, content, phone) {
+async function saveMessage(companyName, content, phone, source) {
     if (usePostgres) {
         // 动态 INSERT：根据当前实际表结构构建，兼容任意历史改造过的表。
         // 有 name 列时同步写入，保证历史兼容查询仍可用。
@@ -138,6 +145,11 @@ async function saveMessage(companyName, content, phone) {
                 insertValues.push(phone || null);
                 continue;
             }
+            if (column.column_name === 'source') {
+                insertColumns.push(column.column_name);
+                insertValues.push(source || 'main');
+                continue;
+            }
             // 未识别的列：仅当必填且无默认值时干预，否则交给数据库默认值填
             if (column.is_nullable === 'NO' && !column.column_default) {
                 throw new Error(`messages 表存在未知必填字段：${column.column_name}，请人工处理`);
@@ -153,8 +165,8 @@ async function saveMessage(companyName, content, phone) {
         return result.rows[0].id;
     }
 
-    const insertCols = ['company_name', 'content', 'phone'];
-    const insertVals = [companyName, content, phone || null];
+    const insertCols = ['company_name', 'content', 'phone', 'source'];
+    const insertVals = [companyName, content, phone || null, source || 'main'];
     if (legacyNameColumn) {
         insertCols.unshift('name');
         insertVals.unshift(companyName);
@@ -184,6 +196,13 @@ function escapeHtml(value) {
         .replaceAll('>', '&gt;')
         .replaceAll('"', '&quot;')
         .replaceAll("'", '&#39;');
+}
+
+function sourceLabel(value) {
+    if (String(value || 'main') === 'ai') {
+        return '<span style="padding:2px 8px;border-radius:999px;background:#ede9fe;color:#6d28d9;font-size:12px;">AI 主页</span>';
+    }
+    return '<span style="padding:2px 8px;border-radius:999px;background:#e0f2fe;color:#075985;font-size:12px;">主站</span>';
 }
 
 function getRequestPath(request) {
@@ -236,7 +255,8 @@ const ADMIN_PAGE_STYLE = `
         th { color: #344054; background: #f9fafb; font-weight: 600; white-space: nowrap; }
         td:nth-child(1) { color: #98a2b3; }
         td:nth-child(3) { white-space: nowrap; color: #475467; }
-        td:nth-child(5) { color: #667085; white-space: nowrap; }
+        td:nth-child(4) { white-space: nowrap; }
+        td:nth-child(6) { color: #667085; white-space: nowrap; }
         tbody tr:hover { background: #fcfcfd; }
         tbody tr:last-child td { border-bottom: 0; }
         pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: inherit; color: #344054; }
@@ -276,6 +296,7 @@ function sendMessagesTable(response, messages) {
             <td>${escapeHtml(message.id)}</td>
             <td>${escapeHtml(message.company_name)}</td>
             <td>${escapeHtml(message.phone)}</td>
+            <td>${sourceLabel(message.source)}</td>
             <td><pre>${escapeHtml(message.content)}</pre></td>
             <td>${escapeHtml(formatTimestamp(message.created_at))}</td>
         </tr>`).join('\n');
@@ -288,9 +309,9 @@ function sendMessagesTable(response, messages) {
         </div>
         <div class="table-wrap">
             <table>
-                <thead><tr><th>ID</th><th>公司名</th><th>电话</th><th>留言内容</th><th>提交时间</th></tr></thead>
+                <thead><tr><th>ID</th><th>公司名</th><th>电话</th><th>来源</th><th>留言内容</th><th>提交时间</th></tr></thead>
                 <tbody>
-${rows || '            <tr><td class="empty" colspan="5">暂无留言</td></tr>'}
+${rows || '            <tr><td class="empty" colspan="6">暂无留言</td></tr>'}
                 </tbody>
             </table>
         </div>`;
@@ -420,25 +441,44 @@ async function handleRequest(request, response) {
 
     if (request.method === 'POST' && pathname === '/api/messages') {
         try {
-            const body = JSON.parse(await readRequestBody(request));
-            const companyName = String(body.companyName || body.company || '').trim();
-            const phone = String(body.phone || '').trim();
-            const content = String(body.content || '').trim();
-
-            if (!companyName || !phone || !content) {
-                sendJson(response, 400, { error: '公司名称、联系电话和咨询需求不能为空' });
-                return;
+            const rawBody = await readRequestBody(request);
+            const contentType = String(request.headers['content-type'] || '').toLowerCase();
+            let body;
+            if (contentType.includes('application/x-www-form-urlencoded')) {
+                body = Object.fromEntries(new URLSearchParams(rawBody).entries());
+            } else {
+                body = JSON.parse(rawBody);
             }
-            if (companyName.length > 100 || phone.length > 30 || content.length > 5000) {
+            const source = body.source === 'ai' ? 'ai' : 'main';
+
+            let companyName, phone, content;
+            if (source === 'ai') {
+                // AI 主页咨询表单：称呼可选，联系方式可为微信/手机/邮箱，需求必填
+                companyName = String(body.companyName || body.company || body.name || '').trim();
+                phone = String(body.phone || body.contact || '').trim();
+                content = String(body.content || body.message || '').trim();
+                if (!content) { sendJson(response, 400, { error: '需求描述不能为空' }); return; }
+                if (!phone) { sendJson(response, 400, { error: '请填写联系方式，方便回复您' }); return; }
+                if (!companyName) { companyName = '（未填称呼）'; }
+            } else {
+                companyName = String(body.companyName || body.company || '').trim();
+                phone = String(body.phone || '').trim();
+                content = String(body.content || '').trim();
+                if (!companyName || !phone || !content) {
+                    sendJson(response, 400, { error: '公司名称、联系电话和咨询需求不能为空' });
+                    return;
+                }
+                if (!/^[\d+\-\s()]{5,30}$/.test(phone)) {
+                    sendJson(response, 400, { error: '联系电话格式不正确' });
+                    return;
+                }
+            }
+            if (companyName.length > 100 || phone.length > 60 || content.length > 5000) {
                 sendJson(response, 400, { error: '字段长度超出限制' });
                 return;
             }
-            if (!/^[\d+\-\s()]{5,30}$/.test(phone)) {
-                sendJson(response, 400, { error: '联系电话格式不正确' });
-                return;
-            }
 
-            const id = await saveMessage(companyName, content, phone);
+            const id = await saveMessage(companyName, content, phone, source);
             sendJson(response, 201, {
                 id,
                 message: '留言提交成功'
