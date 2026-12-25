@@ -57,6 +57,8 @@ async function initializeDatabase() {
         await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS phone TEXT');
         await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS source TEXT');
         await pool.query("UPDATE messages SET source = 'main' WHERE source IS NULL");
+        await pool.query('ALTER TABLE messages ADD COLUMN IF NOT EXISTS status TEXT');
+        await pool.query("UPDATE messages SET status = 'new' WHERE status IS NULL");
         const currentColumns = await pool.query(`
             SELECT column_name
             FROM information_schema.columns
@@ -96,6 +98,11 @@ async function initializeDatabase() {
         database.exec('ALTER TABLE messages ADD COLUMN source TEXT');
     }
     database.exec("UPDATE messages SET source = 'main' WHERE source IS NULL");
+    const hasStatus = columns.some(column => column.name === 'status');
+    if (!hasStatus) {
+        database.exec('ALTER TABLE messages ADD COLUMN status TEXT');
+    }
+    database.exec("UPDATE messages SET status = 'new' WHERE status IS NULL");
     await backfillPhoneFromContent();
 }
 
@@ -125,7 +132,7 @@ async function backfillPhoneFromContent() {
 async function getMessages() {
     if (usePostgres) {
         const result = await pool.query(`
-            SELECT id, company_name, phone, content, created_at, source
+            SELECT id, company_name, phone, content, created_at, source, status
             FROM messages
             ORDER BY id DESC
         `);
@@ -133,7 +140,7 @@ async function getMessages() {
     }
 
     return database.prepare(`
-        SELECT id, company_name, phone, content, created_at, source
+        SELECT id, company_name, phone, content, created_at, source, status
         FROM messages
         ORDER BY id DESC
     `).all();
@@ -175,6 +182,11 @@ async function saveMessage(companyName, content, phone, source) {
                 insertValues.push(source || 'main');
                 continue;
             }
+            if (column.column_name === 'status') {
+                insertColumns.push(column.column_name);
+                insertValues.push('new');
+                continue;
+            }
             // 未识别的列：仅当必填且无默认值时干预，否则交给数据库默认值填
             if (column.is_nullable === 'NO' && !column.column_default) {
                 throw new Error(`messages 表存在未知必填字段：${column.column_name}，请人工处理`);
@@ -190,8 +202,8 @@ async function saveMessage(companyName, content, phone, source) {
         return result.rows[0].id;
     }
 
-    const insertCols = ['company_name', 'content', 'phone', 'source'];
-    const insertVals = [companyName, content, phone || null, source || 'main'];
+    const insertCols = ['company_name', 'content', 'phone', 'source', 'status'];
+    const insertVals = [companyName, content, phone || null, source || 'main', 'new'];
     if (legacyNameColumn) {
         insertCols.unshift('name');
         insertVals.unshift(companyName);
@@ -201,6 +213,60 @@ async function saveMessage(companyName, content, phone, source) {
         `INSERT INTO messages (${insertCols.join(', ')}) VALUES (${placeholders})`
     ).run(...insertVals);
     return Number(result.lastInsertRowid);
+}
+
+// POST 防刷限流：按客户端 IP 的滑动窗口（单实例内存，留言板流量小足够）
+const RATE_WINDOW_MS = 60 * 1000;
+const RATE_MAX = Number(process.env.RATE_LIMIT_MAX || 5);
+const rateBuckets = new Map();
+function getClientIp(request) {
+    const fwd = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    return fwd || (request.socket && request.socket.remoteAddress) || 'unknown';
+}
+function isRateLimited(ip) {
+    const now = Date.now();
+    const list = (rateBuckets.get(ip) || []).filter(t => now - t < RATE_WINDOW_MS);
+    if (list.length >= RATE_MAX) { rateBuckets.set(ip, list); return true; }
+    list.push(now);
+    rateBuckets.set(ip, list);
+    return false;
+}
+
+async function deleteMessage(id) {
+    if (usePostgres) {
+        const r = await pool.query('DELETE FROM messages WHERE id = $1 RETURNING id', [id]);
+        return r.rows.length > 0;
+    }
+    const r = database.prepare('DELETE FROM messages WHERE id = ?').run(id);
+    return Number(r.changes) > 0;
+}
+
+async function updateMessageStatus(id, status) {
+    if (usePostgres) {
+        const r = await pool.query('UPDATE messages SET status = $1 WHERE id = $2 RETURNING id', [status, id]);
+        return r.rows.length > 0;
+    }
+    const r = database.prepare('UPDATE messages SET status = ? WHERE id = ?').run(status, id);
+    return Number(r.changes) > 0;
+}
+
+function buildMessagesCsv(messages) {
+    const headers = ['id', 'company_name', 'phone', 'content', 'source', 'status', 'created_at'];
+    const esc = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s; };
+    const lines = [headers.join(',')];
+    for (const m of messages) {
+        lines.push([m.id, m.company_name, m.phone ?? '', m.content, m.source ?? 'main', m.status ?? 'new', formatTimestamp(m.created_at)].map(esc).join(','));
+    }
+    return '\ufeff' + lines.join('\r\n');
+}
+
+function sendAdminUnauthorized(request, response) {
+    response.writeHead(401, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'WWW-Authenticate': 'Basic realm="message-admin"',
+        'Cache-Control': 'no-store'
+    });
+    response.end(JSON.stringify({ error: '未授权' }));
 }
 
 function sendJson(response, statusCode, payload) {
@@ -228,6 +294,13 @@ function sourceLabel(value) {
         return '<span style="padding:2px 8px;border-radius:999px;background:#ede9fe;color:#6d28d9;font-size:12px;">AI 主页</span>';
     }
     return '<span style="padding:2px 8px;border-radius:999px;background:#e0f2fe;color:#075985;font-size:12px;">主站</span>';
+}
+
+function statusBadge(value) {
+    if (String(value || 'new') === 'done') {
+        return '<span style="padding:2px 8px;border-radius:999px;background:#dcfce7;color:#166534;font-size:12px;">已处理</span>';
+    }
+    return '<span style="padding:2px 8px;border-radius:999px;background:#fef9c3;color:#854d0e;font-size:12px;">待处理</span>';
 }
 
 function getRequestPath(request) {
@@ -282,6 +355,12 @@ const ADMIN_PAGE_STYLE = `
         td:nth-child(3) { white-space: nowrap; color: #475467; }
         td:nth-child(4) { white-space: nowrap; }
         td:nth-child(6) { color: #667085; white-space: nowrap; }
+        td:nth-child(7) { white-space: nowrap; }
+        td.actions { white-space: nowrap; }
+        .mini { padding: 4px 10px; margin-right: 6px; font-size: 12px; color: #344054; background: #fff; border: 1px solid #d0d5dd; border-radius: 6px; cursor: pointer; }
+        .mini:hover { background: #f9fafb; }
+        .mini.danger { color: #b42318; border-color: #f4a4a0; }
+        .mini.danger:hover { background: #fef3f2; }
         tbody tr:hover { background: #fcfcfd; }
         tbody tr:last-child td { border-bottom: 0; }
         pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: inherit; color: #344054; }
@@ -324,22 +403,32 @@ function sendMessagesTable(response, messages) {
             <td>${sourceLabel(message.source)}</td>
             <td><pre>${escapeHtml(message.content)}</pre></td>
             <td>${escapeHtml(formatTimestamp(message.created_at))}</td>
+            <td>${statusBadge(message.status)}</td>
+            <td class="actions">
+                <button class="mini" onclick="toggleStatus(${message.id}, '${escapeHtml(message.status || 'new')}')">${message.status === 'done' ? '标记未处理' : '标记已处理'}</button>
+                <button class="mini danger" onclick="delMsg(${message.id})">删除</button>
+            </td>
         </tr>`).join('\n');
 
     const content = `        <h1>留言管理</h1>
         <div class="toolbar">
-            <span class="stats">共 ${messages.length} 条留言 · 按提交时间倒序</span>
+            <span class="stats">共 ${messages.length} 条留言 · 待处理 ${messages.filter(m => (m.status || 'new') !== 'done').length} · 按提交时间倒序</span>
+            <a class="btn" href="/admin/export.csv">导出 CSV</a>
             <a class="btn" href="/admin">刷新</a>
             <a class="btn" href="/">返回主页</a>
         </div>
         <div class="table-wrap">
             <table>
-                <thead><tr><th>ID</th><th>公司名</th><th>电话</th><th>来源</th><th>留言内容</th><th>提交时间</th></tr></thead>
+                <thead><tr><th>ID</th><th>公司名</th><th>电话</th><th>来源</th><th>留言内容</th><th>提交时间</th><th>状态</th><th>操作</th></tr></thead>
                 <tbody>
-${rows || '            <tr><td class="empty" colspan="6">暂无留言</td></tr>'}
+${rows || '            <tr><td class="empty" colspan="8">暂无留言</td></tr>'}
                 </tbody>
             </table>
-        </div>`;
+        </div>
+        <script>
+        async function delMsg(id){ if(!confirm('确定删除留言 #'+id+' ？此操作不可恢复。')) return; const r=await fetch('/api/admin/messages/'+id,{method:'DELETE'}); if(r.ok){location.reload();}else{alert('删除失败');} }
+        async function toggleStatus(id,cur){ const next=cur==='done'?'new':'done'; const r=await fetch('/api/admin/messages/'+id+'/status',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({status:next})}); if(r.ok){location.reload();}else{alert('操作失败');} }
+        </script>`;
 
     sendAdminPage(response, 200, '留言管理 · 个人主页后台', content);
 }
@@ -410,7 +499,7 @@ async function handleRequest(request, response) {
         response.writeHead(204, {
             'Access-Control-Allow-Origin': FRONTEND_ORIGIN,
             'Vary': 'Origin',
-            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
             'Access-Control-Allow-Headers': 'Content-Type'
         });
         response.end();
@@ -434,6 +523,40 @@ async function handleRequest(request, response) {
         }
 
         sendJson(response, 200, await getMessages());
+        return;
+    }
+
+    // 后台：删除单条留言
+    const adminMsgMatch = pathname.match(/^\/api\/admin\/messages\/(\d+)$/);
+    if (adminMsgMatch && request.method === 'DELETE') {
+        if (!hasBasicAdminAccess(request)) { sendAdminUnauthorized(request, response); return; }
+        const ok = await deleteMessage(Number(adminMsgMatch[1]));
+        sendJson(response, ok ? 200 : 404, ok ? { deleted: true } : { error: '留言不存在' });
+        return;
+    }
+
+    // 后台：切换处理状态
+    const adminStatusMatch = pathname.match(/^\/api\/admin\/messages\/(\d+)\/status$/);
+    if (adminStatusMatch && request.method === 'POST') {
+        if (!hasBasicAdminAccess(request)) { sendAdminUnauthorized(request, response); return; }
+        let body;
+        try { body = JSON.parse(await readRequestBody(request)); } catch { body = {}; }
+        const status = body.status === 'done' ? 'done' : 'new';
+        const ok = await updateMessageStatus(Number(adminStatusMatch[1]), status);
+        sendJson(response, ok ? 200 : 404, ok ? { status } : { error: '留言不存在' });
+        return;
+    }
+
+    // 后台：导出 CSV
+    if (pathname === '/admin/export.csv' && request.method === 'GET') {
+        if (!hasBasicAdminAccess(request)) { sendAdminUnauthorized(request, response); return; }
+        const csv = buildMessagesCsv(await getMessages());
+        response.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="messages.csv"',
+            'Cache-Control': 'no-store'
+        });
+        response.end(csv);
         return;
     }
 
@@ -466,6 +589,10 @@ async function handleRequest(request, response) {
 
     if (request.method === 'POST' && pathname === '/api/messages') {
         try {
+            if (isRateLimited(getClientIp(request))) {
+                sendJson(response, 429, { error: '提交过于频繁，请稍后再试' });
+                return;
+            }
             const rawBody = await readRequestBody(request);
             const contentType = String(request.headers['content-type'] || '').toLowerCase();
             let body;
