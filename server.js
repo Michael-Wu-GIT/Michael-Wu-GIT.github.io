@@ -645,6 +645,15 @@ async function handleRequest(request, response) {
         return;
     }
 
+    if (request.method === 'GET' && pathname === '/main.js') {
+        fs.readFile(path.join(ROOT_DIR, 'main.js'), (error, content) => {
+            if (error) { sendJson(response, 404, { error: 'not found' }); return; }
+            response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+            response.end(content);
+        });
+        return;
+    }
+
     if (request.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
         serveIndex(response);
         return;

@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self' https://message-api-o8nd.onrender.com; form-action 'self' https://message-api-o8nd.onrender.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>吴永毅 · 企业数字化咨询顾问 | 数据资产 · 业财融合 · 数据治理</title>
     <meta name="description" content="吴永毅，企业数字化咨询顾问，24 年 ERP / BI / 数据治理实战经验。面向国央企与集团企业，提供数据资产入表、业财融合、数据治理、内控合规、REITs 数字化与供应链优化咨询服务。">
@@ -1061,7 +1062,7 @@
             </div>
             <div>
                 <h3 style="font-size:16px;font-weight:700;color:#fff;margin-bottom:12px;">快捷留言</h3>
-                <form class="contact-form" onsubmit="handleForm(event)">
+                <form class="contact-form">
                     <input type="text" name="company" placeholder="公司名称" required>
                     <input type="tel" name="phone" placeholder="联系电话" required>
                     <textarea name="content" placeholder="请简要描述您的咨询需求…" required></textarea>
@@ -1079,113 +1080,7 @@
     <p style="margin-top:4px;">案例均已脱敏处理，隐去客户名称与敏感信息</p>
 </footer>
 
-<script>
-    document.getElementById('navToggle').addEventListener('click', function() {
-        document.getElementById('navLinks').classList.toggle('active');
-    });
-    document.querySelectorAll('.nav-links a').forEach(a => {
-        a.addEventListener('click', () => {
-            document.getElementById('navLinks').classList.remove('active');
-        });
-    });
-    const observer = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                entry.target.classList.add('visible');
-            }
-        });
-    }, { threshold: 0.1 });
-    document.querySelectorAll('.fade-in').forEach(el => observer.observe(el));
-    const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
-    const API_BASE_URL = window.MESSAGE_API_BASE || (window.location.protocol === 'file:' ? 'http://localhost:3000' : isLocalHost ? window.location.origin : 'https://message-api-o8nd.onrender.com');
-
-    function setMessageStatus(text, isError = false) {
-        const status = document.getElementById('messageStatus');
-        status.textContent = text;
-        status.classList.toggle('error', isError);
-    }
-
-    async function handleForm(e) {
-        e.preventDefault();
-        const form = e.target;
-        const formData = new FormData(form);
-        const company = String(formData.get('company') || '').trim();
-        const phone = String(formData.get('phone') || '').trim();
-        const content = String(formData.get('content') || '').trim();
-
-        if (!company || !phone || !content) {
-            setMessageStatus('请填写公司名称、联系电话和咨询需求。', true);
-            return;
-        }
-
-        const button = form.querySelector('button[type="submit"]');
-        button.disabled = true;
-        setMessageStatus('正在提交…');
-
-        try {
-            const response = await fetch(`${API_BASE_URL}/api/messages`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ companyName: company, phone, content })
-            });
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error || '留言提交失败');
-            form.reset();
-            setMessageStatus('提交成功，我会在 24 小时内与您联系。');
-        } catch (error) {
-            setMessageStatus(error.message || '留言提交失败，请稍后重试。', true);
-        } finally {
-            button.disabled = false;
-        }
-    }
-</script>
-
-<script>
-/* AI 板块交互：整卡点击展开/收起 + 同组互斥 + 轻量入场动画
-   渐进增强 —— 本段不执行时，原生 details 折叠仍可正常展开收起 */
-(function () {
-    var section = document.getElementById('ai');
-    if (!section) return;
-
-    var items = section.querySelectorAll('.ai-detail');
-    if (!items.length) return;
-
-    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    // 同组单开互斥 + 展开入场动画
-    function onToggle(current) {
-        if (!current.open) return;
-        items.forEach(function (other) {
-            if (other !== current && other.open) other.open = false;
-        });
-        var body = current.querySelector('.ai-detail-body');
-        if (reduce || !body || typeof Element.prototype.animate !== 'function') return;
-        body.animate(
-            [{ opacity: 0, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'translateY(0)' }],
-            { duration: 180, easing: 'ease-out' }
-        );
-    }
-
-    items.forEach(function (item) {
-        item.addEventListener('toggle', function () { onToggle(item); });
-    });
-
-    // 整卡点击：委托到卡片，避开 summary / 链接 / 划词选择
-    section.querySelectorAll('.case-card').forEach(function (card) {
-        var box = card.querySelector('.ai-detail');
-        if (!box) return;
-        card.addEventListener('click', function (e) {
-            var t = e.target;
-            if (!t || !t.closest) return;
-            if (t.closest('summary')) return;
-            if (t.closest('a')) return;
-            var sel = window.getSelection();
-            if (sel && String(sel).length > 0) return;
-            box.open = !box.open;
-        });
-    });
-})();
-</script>
+<script src="/main.js" defer></script>
 
 </body>
 </html>
